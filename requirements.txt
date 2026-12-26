@@ -3,8 +3,16 @@ numpy
 datasets
 sentence-transformers
 faiss-cpu
+rank-bm25
 transformers
 keybert
+keyphrase-vectorizers
+spacy
 scikit-learn
 torch
+langchain
+langchain-core
+langchain-groq
+python-dotenv
 jupyterlab
+# Note: Also run `python -m spacy download en_core_web_sm` for KeyphraseCountVectorizer

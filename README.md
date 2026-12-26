@@ -34,7 +34,7 @@
 </div>
 
 
-> This project takes 117,592 ML papers from ArXiv, embeds each one into a 384-dimensional vector with `all-MiniLM-L6-v2`, indexes them in FAISS for exact cosine-similarity search, and wraps the whole thing in a **LangChain tool-calling agent** powered by **Groq's `llama-3.1-8b-instant`**. Ask it a research question in plain English, and the agent decides  on its own  whether to retrieve-and-summarize papers (via a batched **DistilBART** tool), extract key phrases (via **KeyBERT + KeyphraseCountVectorizer**), or both, then writes a grounded, cited answer. No answer is generated without retrieved evidence backing it.
+> This project takes 117,592 ML papers from ArXiv, embeds a reproducible 49,986-paper subset into 384-dimensional vectors with `all-MiniLM-L6-v2`, indexes them in FAISS for exact cosine-similarity search paired with **BM25 lexical search via Reciprocal Rank Fusion (RRF)**, and wraps the whole thing in a **LangChain tool-calling agent** powered by **Groq's `llama-3.1-8b-instant`**. Ask it a research question in plain English, and the agent decides on its own whether to retrieve-and-summarize papers (via a batched **DistilBART** tool), extract key phrases (via **KeyBERT + KeyphraseCountVectorizer**), or both, then writes a grounded, cited answer. No answer is generated without retrieved evidence backing it.
 
 <div align="center">
 
@@ -71,8 +71,8 @@ ArXiv publishes ML papers faster than any human can read titles, let alone abstr
 #### 🧠 Semantic search over 50,000 ArXiv ML papers
 Every paper is embedded once, offline, into a 384-dimensional vector using `all-MiniLM-L6-v2`. Queries are embedded with the exact same model at request time, so query and document live in the same semantic space — a query about *"generalization with limited data"* surfaces papers about *"few-shot learning"* even with zero token overlap.
 
-#### ⚡ Sub-second exact retrieval with FAISS
-Rather than approximate nearest-neighbor search, the index is a `faiss.IndexFlatIP` — a brute-force, mathematically exact search over all 50,000 vectors. At this corpus size that costs almost nothing and buys back 100% recall.
+#### ⚡ Sub-second hybrid retrieval (FAISS + BM25 + RRF)
+Rather than approximate nearest-neighbor search, the dense index is a `faiss.IndexFlatIP` — an exact brute-force search over all 49,986 normalized vectors for 100% dense recall. In `src/search.py`, `ArxivSearchEngine` pairs this with `BM25Okapi` lexical search using Reciprocal Rank Fusion (`mode="hybrid"` by default, with `mode="dense"` and `mode="bm25"` also supported), catching both conceptual paraphrases and exact model acronyms like `RoBERTa` or `ViT`.
 
 #### 📝 Batched abstractive summarization
 Retrieved abstracts are summarized with `DistilBART` (`sshleifer/distilbart-cnn-12-6`) — **one call per query, not one call per paper** — with `min_length` computed dynamically from the shortest retrieved abstract so the model is never asked to stretch a 20-word abstract into a 40-word summary.
@@ -100,25 +100,38 @@ The system is organized as two phases that meet at the vector index: an **offlin
 
 ```mermaid
 flowchart TD
-    A[("Raw Dataset<br/>CShorten/ML-ArXiv-Papers<br/>117,592 papers")] --> B[/"EDA<br/>column inspection, null checks"/]
-    B --> C["Cleaning<br/>dedup on abstract - whitespace normalize<br/>reproducible 50K sample, seed = 42"]
-    C --> D["Feature Construction<br/>paper_text = title + ' ' + abstract"]
-    D --> E{{"Embedding Generation<br/>all-MiniLM-L6-v2, 384-dim<br/>batch_size = 32"}}
-    E --> F[("Vector Cache<br/>arxiv_embeddings.npy")]
-    F --> G["L2 Normalization"]
-    G --> H[("FAISS Vector Database<br/>IndexFlatIP")]
-    H --> I["Search Engine<br/>src/search.py :: ArxivSearchEngine"]
-    I --> J["Agent Workflow<br/>LangChain create_agent + Groq llama-3.1-8b-instant"]
-    J -->|tool call| K["Keyword Extraction<br/>KeyBERT + KeyphraseCountVectorizer + MMR"]
-    J -->|tool call| L["Summarizer<br/>DistilBART sshleifer/distilbart-cnn-12-6"]
-    K --> M["Response Assembly"]
-    L --> M
-    M --> N(["Final Grounded Response"])
+    subgraph Offline["Offline Phase — Run Once (EDA.ipynb & Search_Engine.ipynb)"]
+        A[("Raw Dataset<br/>CShorten/ML-ArXiv-Papers<br/>117,592 papers")] --> B["Sample 50K (seed=42) & Dedup<br/>Build paper_text, clean \\s+, len > 30<br/>reset_index(drop=True) -> 49,986"]
+        B --> CSV[("cleaned_arxiv_papers.csv<br/>(titles & abstracts)")]
+        B --> E["MiniLM Encode (batch_size=32)<br/>-> arxiv_embeddings.npy (49986, 384)"]
+        E --> G["Copy + L2 Normalize<br/>+ faiss.IndexFlatIP(384)"]
+        G --> H[("paper_faiss.index")]
+    end
+
+    subgraph Online["Online Phase — Run Per Query (src/search.py & RAG_Pipeline.ipynb)"]
+        Q(["User Query"]) --> AG1["1. Agent Routing<br/>Groq llama-3.1-8b-instant (temp=0)"]
+        AG1 -->|"find / summarize"| T1["Tool 1: search_and_summarize"]
+        AG1 -->|"keywords / topics"| T2["Tool 2: extract_keywords"]
+
+        T1 --> SE["2. Shared Hybrid Retrieval (ArxivSearchEngine)<br/>FAISS Dense + BM25Okapi -> RRF Fusion -> df.iloc[I]"]
+        T2 --> SE
+
+        CSV -.->|"loaded at startup"| SE
+        H -.->|"loaded at startup"| SE
+
+        SE -->|"Tool 1 abstracts"| BART["3a. DistilBART Summarizer<br/>batched, dynamic min_length"]
+        SE -->|"Tool 2 abstracts"| KB["3b. KeyBERT + KeyphraseCountVectorizer<br/>shares MiniLM + spaCy POS + MMR (0.5)"]
+
+        BART -->|"ToolMessage"| AG2["4. Agent Synthesis<br/>Groq grounds answer & cites titles"]
+        KB -->|"ToolMessage"| AG2
+        AG2 --> N(["Final Grounded Response"])
+    end
 
     style A fill:#1e293b,stroke:#64748b,color:#fff
     style N fill:#166534,stroke:#22c55e,color:#fff
     style H fill:#1e3a8a,stroke:#3b82f6,color:#fff
-    style J fill:#7c2d12,stroke:#f97316,color:#fff
+    style AG1 fill:#7c2d12,stroke:#f97316,color:#fff
+    style AG2 fill:#7c2d12,stroke:#f97316,color:#fff
 ```
 
 **Reading the diagram, stage by stage:**
@@ -362,8 +375,9 @@ Rules:
 | Summarizer | `sshleifer/distilbart-cnn-12-6`, batched, GPU-accelerated |
 | Keyword model | KeyBERT + `KeyphraseCountVectorizer`, MMR diversity 0.5 |
 | Dev/test hardware | NVIDIA GeForce RTX 3050 Laptop GPU |
-| **Average end-to-end latency** | **≈ 0.88 seconds / query** |
-| Measured batch | 5 queries completed in ≈ 4.4 seconds total |
+| **Average end-to-end latency (dense baseline)** | **≈ 0.88 seconds / query** |
+| Measured batch (dense baseline) | 5 queries completed in ≈ 4.4 seconds total (`Search_Engine.ipynb`) |
+| Retrieval evaluation harness | `eval.py` (Recall@1, Recall@k, MRR@k, NDCG@k across `dense`, `bm25`, `hybrid`) + `tests/test_search.py` |
 
 > [!IMPORTANT]
 > The ≈0.88s figure is **end-to-end**: query encoding, FAISS retrieval, keyword extraction, summarization, and response assembly combined — not vector search in isolation. Vector search over 50,000 exact `IndexFlatIP` vectors is a small fraction of that budget; DistilBART's batched generation and KeyBERT's candidate ranking are the more expensive stages, which is exactly why [Performance Optimizations](#-performance-optimizations) targets those two the hardest.
@@ -381,6 +395,7 @@ Rules:
 | **Sentence-Transformers** (`all-MiniLM-L6-v2`) | Embedding model | Purpose-trained for sentence-level cosine similarity — unlike raw BERT `[CLS]` embeddings, which are not optimized for this out of the box.|
 | **scikit-learn** | Classical ML utilities | `cosine_similarity` for prototyping and sanity-checking against FAISS's raw output; `ENGLISH_STOP_WORDS` (318 words) as the baseline stoplist before keyphrase extraction replaced it |
 | **FAISS** (Meta AI) | Vector index | The de facto production standard for vector search; `IndexFlatIP` specifically gives exact (not approximate) results at this corpus size.|
+| **`rank-bm25`** (`BM25Okapi`) | Lexical hybrid search | Pairs exact token/acronym matching with FAISS dense retrieval via Reciprocal Rank Fusion (RRF) inside `src/search.py` |
 | **Transformers** | Model runtime | Supplies the `pipeline("summarization", ...)` abstraction and every tokenizer/model class the project depends on |
 | **DistilBART** (`sshleifer/distilbart-cnn-12-6`) | Summarization | 300MB vs. 1.6GB for `facebook/bart-large-cnn` — a project code comment, not a marketing number. |
 | **KeyBERT** | Keyword ranking | Embedding-based relevance ranking that reuses the *same* MiniLM instance used for document embedding, so keyword scores live in the same vector space as retrieval |
@@ -552,8 +567,10 @@ A few of the items below overlap with things this project already does in a firs
 
 | Improvement | What it adds | Why it's next |
 |---|---|---|
-| **Cross-encoder reranking** | A second-stage model that jointly scores the query against just the top ~20–50 bi-encoder candidates, before returning the final top-k | Directly motivated by real testing — the *"Vision Transformer"* query in [AI Agent Workflow](#-ai-agent-workflow) topped out at a 0.4839 similarity score, a sign the corpus's best bi-encoder match still wasn't a strong one |
-| **Hybrid search (BM25 + vector)** | Combines exact keyword/acronym matching with semantic search | Semantic search can under-rank exact model-name matches (`BERT`, `RoBERTa`) in favor of topically-similar-but-wrong papers; a hybrid score would catch what pure embedding similarity sometimes misses |
+| **Cross-encoder reranking** | A second-stage model that jointly scores the query against just the top ~20–50 hybrid candidates, before returning the final top-k | Directly motivated by real testing — the *"Vision Transformer"* query in [AI Agent Workflow](#-ai-agent-workflow) topped out at a 0.4839 similarity score, a sign the corpus's best bi-encoder match still wasn't a strong one |
+| **Confidence thresholding & agent grounding evals** | Warns when max cosine similarity falls below a threshold (e.g. `< 0.45`) and adds automated Ragas/ROUGE evaluation alongside `eval.py`'s retrieval metrics | Prevents an 8B model from over-confidently framing weak matches and quantifies summarization + citation faithfulness |
+
+*(Previously planned **Hybrid search (BM25 + FAISS via RRF)** and **Retrieval evaluation (`eval.py` + `tests/test_search.py`)** are now implemented in `src/search.py` and the repo root.)*
 
 ---
 
@@ -564,8 +581,7 @@ Fanite/
 ├── data/
 │   ├── arxiv_embeddings.npy
 │   ├── cleaned_arxiv_papers.csv
-│   ├── paper_faiss.index
-│   └── dataset.md
+│   └── paper_faiss.index
 ├── docs/
 ├── images/
 ├── notebooks/
@@ -574,6 +590,9 @@ Fanite/
 │   └── RAG_Pipeline.ipynb
 ├── src/
 │   └── search.py
+├── tests/
+│   └── test_search.py
+├── eval.py
 ├── .env
 ├── .gitignore
 ├── README.md
@@ -583,7 +602,9 @@ Fanite/
 | Path | Purpose |
 |---|---|
 | `data/` | All cached artifacts — embeddings, the cleaned corpus, and the FAISS index. Nothing here is source-controlled; all of it is regenerated by `EDA.ipynb` and `Search_Engine.ipynb` on a clean checkout |
-| `src/search.py` | The one place retrieval logic lives — `ArxivSearchEngine`, imported by every notebook and tool that needs to search the corpus |
+| `src/search.py` | The one place retrieval logic lives — `ArxivSearchEngine` (supporting `hybrid`, `dense`, and `bm25` modes), imported by notebooks, tools, and `eval.py` |
+| `eval.py` | Reproducible retrieval evaluation script comparing `dense`, `bm25`, and `hybrid` (RRF) on Recall@1, Recall@k, MRR@k, NDCG@k, latency, and the 5 spot-check queries |
+| `tests/test_search.py` | Offline `unittest` suite verifying FAISS + BM25 hybrid retrieval, `k` clamping, error handling, and evaluation metrics |
 | `notebooks/` | The three notebooks documented throughout this README, deliberately separated by concern (see [Engineering Decisions](#-engineering-decisions)) |
 | `.env` | Holds `GROQ_API_KEY`; never committed |
 
