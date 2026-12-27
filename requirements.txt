@@ -13,6 +13,7 @@ torch
 langchain
 langchain-core
 langchain-groq
+langgraph
 python-dotenv
 jupyterlab
 # Note: Also run `python -m spacy download en_core_web_sm` for KeyphraseCountVectorizer
